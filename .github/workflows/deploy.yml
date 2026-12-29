@@ -1,110 +1,82 @@
 # Deploy to Linux Server
 #
-# This workflow builds and deploys the GithubScrapper app to a remote Linux server via SSH and rsync.
-# Each step is explained below.
+# Builds the GithubScrapper app and deploys it over SSH and rsync.
+# Logs in as a limited user that can only update the app folder and restart the app.
 
-name: Deploy to Linux Server  # Workflow display name in GitHub Actions UI
+name: Deploy to Linux Server
 
 on:
   push:
+    branches: [main]
     paths-ignore:
       - '.github/workflows/deploy.yml'
-  workflow_dispatch:         # Allow manual run from Actions tab
+  workflow_dispatch:            # Allow manual run from Actions tab
+
+permissions:
+  contents: read
 
 concurrency:
   group: deploy-githubscrapper  # Only one deploy at a time
-  cancel-in-progress: true      # Cancel previous if new one starts
+  cancel-in-progress: true
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest      # Use latest Ubuntu runner
+    if: github.ref == 'refs/heads/main'   # Also blocks manual runs from other branches
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout         # Step: Checkout repo code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET       # Step: Install .NET SDK 8.x
+      - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
 
-      - name: Restore          # Step: Restore NuGet packages
+      - name: Restore
         run: dotnet restore GithubScrapper/GithubScrapper.csproj
 
-      - name: Publish          # Step: Build and publish app to ./publish
+      - name: Publish
         run: dotnet publish GithubScrapper/GithubScrapper.csproj -c Release -o ./publish
 
-      - name: Start SSH Agent  # Step: Start SSH agent for key-based auth
-        uses: webfactory/ssh-agent@v0.9.0
-        with:
-          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}  # Load SSH key from secrets
-
-      - name: Add host key     # Step: Add server host key to known_hosts
+      - name: Set up SSH
         env:
-          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
-          PORT="${SSH_PORT:-22}"
-          ssh-keyscan -p "$PORT" -H "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/deploy_known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            UserKnownHostsFile ~/.ssh/deploy_known_hosts
+            StrictHostKeyChecking yes
+          EOF
 
-      - name: Ensure target directory exists  # Step: Create /var/www/GithubScrapper if missing
-        env:
-          SSH_PORT: ${{ secrets.SSH_PORT }}
+      - name: Back up AppFiles and settings on server
         run: |
-          PORT="${SSH_PORT:-22}"
-          ssh -p "$PORT" "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" "mkdir -p /var/www/GithubScrapper"
+          ssh target 'bash -s' <<'EOF'
+          set -e
+          TARGET_DIR="/var/www/GithubScrapper"
+          BACKUP_DIR="$TARGET_DIR/bak_$(date +%Y%m%d_%H%M%S)"
+          mkdir -p "$BACKUP_DIR"
+          cp -r "$TARGET_DIR/AppFiles" "$TARGET_DIR/appsettings.json" "$BACKUP_DIR/"
+          # Keep only the last 5 backups, including the new one
+          ls -dt "$TARGET_DIR"/bak_* | tail -n +6 | xargs -r rm -rf --
+          EOF
 
-      - name: Backup existing files on server # Step: Backup all files except backups and appsettings.json
-        env:
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-        run: |
-          PORT="${SSH_PORT:-22}"
-          ssh -p "$PORT" "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" '
-            set -e
-            TARGET_DIR="/var/www/GithubScrapper"
-            BACKUP_DIR="$TARGET_DIR/bak_$(date +%Y%m%d_%H%M%S)"
-            mkdir -p "$BACKUP_DIR"
-            # Copy AppFiles, AppFiles/downloads, and appsettings.json to backup folder
-            if [ -d "$TARGET_DIR/AppFiles" ]; then
-              cp -r "$TARGET_DIR/AppFiles" "$BACKUP_DIR/"
-            fi
-            if [ -f "$TARGET_DIR/appsettings.json" ]; then
-              cp "$TARGET_DIR/appsettings.json" "$BACKUP_DIR/"
-            fi
-            # Keep only the last 5 backup folders (including the new one)
-            BACKUPS=( $(ls -dt $TARGET_DIR/bak_* 2>/dev/null) )
-            if [ ${#BACKUPS[@]} -gt 5 ]; then
-              for OLD in "${BACKUPS[@]:5}"; do
-                rm -rf "$OLD"
-              done
-            fi
-            # Ensure AppFiles and AppFiles/downloads exist and set permissions
-            if [ ! -d "$TARGET_DIR/AppFiles" ]; then
-              mkdir -p "$TARGET_DIR/AppFiles"
-            fi
-            if [ ! -d "$TARGET_DIR/AppFiles/downloads" ]; then
-              mkdir -p "$TARGET_DIR/AppFiles/downloads"
-            fi
-            sudo chown -R www-data:www-data /var/www/GithubScrapper/AppFiles
-          '
+      - name: Sync files to server
+        run: rsync -az --exclude "/appsettings.json" --exclude "/AppFiles" ./publish/ target:/var/www/GithubScrapper/
 
-      - name: Sync files to server           # Step: Rsync published files to server, exclude appsettings.json
-        env:
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-        run: |
-          PORT="${SSH_PORT:-22}"
-          rsync -az --exclude "appsettings.json" -e "ssh -p $PORT" ./publish/ "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/var/www/GithubScrapper/"
+      - name: Restart app
+        run: ssh target "sudo systemctl restart GithubScrapper"
 
-      - name: Set permissions on AppFiles directory
-        env:
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-        run: |
-          PORT="${SSH_PORT:-22}"
-          ssh -p "$PORT" "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" "chmod -R 755 /var/www/GithubScrapper/AppFiles"
-          echo "Permissions set on AppFiles directory."
-
-      - name: Restart GithubScrapper service on server  # Step: Restart the service to apply new deployment
-        env:
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-        run: |
-          PORT="${SSH_PORT:-22}"
-          ssh -p "$PORT" "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" "sudo systemctl restart GithubScrapper && sudo systemctl status GithubScrapper"
+      - name: Check website
+        run: curl -fsS -o /dev/null --retry 10 --retry-delay 3 --retry-all-errors https://githubscrapper.refatmustaque.com/
