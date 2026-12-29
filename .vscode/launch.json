@@ -8,7 +8,7 @@
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build",
-            "program": "${workspaceFolder}/GithubScrapper/bin/Debug/net8.0/GithubScrapper.dll",
+            "program": "${workspaceFolder}/GithubScrapper/bin/Debug/net10.0/GithubScrapper.dll",
             "args": [],
             "cwd": "${workspaceFolder}/GithubScrapper",
             "stopAtEntry": false,
